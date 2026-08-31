@@ -1,0 +1,122 @@
+name: Deploy OpenCom
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_functions:
+        description: "Deploy Convex functions"
+        type: boolean
+        default: true
+      deploy_web:
+        description: "Build/push dashboard + help"
+        type: boolean
+        default: true
+      retag_backend:
+        description: "Retag pinned ghcr Convex image into ECR"
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: sa-east-1
+  ECS_CLUSTER: corpx-prod-ecs
+  CONVEX_IMAGE_TAG: precompiled-2026-08-29-1733af0
+
+jobs:
+  convex-functions:
+    if: inputs.deploy_functions
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Deploy functions to self-hosted Convex
+        working-directory: packages/convex
+        env:
+          CONVEX_SELF_HOSTED_URL: ${{ secrets.CONVEX_SELF_HOSTED_URL }}
+          CONVEX_SELF_HOSTED_ADMIN_KEY: ${{ secrets.CONVEX_SELF_HOSTED_ADMIN_KEY }}
+        run: npx convex deploy
+
+  web:
+    if: inputs.deploy_web
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+      - name: Build and push web image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -f deploy/Dockerfile.web \
+            --build-arg NEXT_PUBLIC_OPENCOM_DEFAULT_BACKEND_URL="${{ secrets.CONVEX_SELF_HOSTED_URL }}" \
+            -t $REGISTRY/corpx-prod-opencom-web:$IMAGE_TAG \
+            -t $REGISTRY/corpx-prod-opencom-web:latest \
+            -t $REGISTRY/corpx-prod-opencom-help:$IMAGE_TAG \
+            -t $REGISTRY/corpx-prod-opencom-help:latest \
+            .
+          docker push $REGISTRY/corpx-prod-opencom-web:$IMAGE_TAG
+          docker push $REGISTRY/corpx-prod-opencom-web:latest
+          docker push $REGISTRY/corpx-prod-opencom-help:$IMAGE_TAG
+          docker push $REGISTRY/corpx-prod-opencom-help:latest
+      - name: Deploy web + help ECS
+        run: |
+          aws ecs update-service --cluster $ECS_CLUSTER --service corpx-prod-opencom-web --force-new-deployment
+          aws ecs update-service --cluster $ECS_CLUSTER --service corpx-prod-opencom-help --force-new-deployment
+
+  backend-image:
+    if: inputs.retag_backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+      - name: Retag pinned ghcr image into ECR
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          docker pull ghcr.io/get-convex/convex-backend:${CONVEX_IMAGE_TAG}
+          docker tag ghcr.io/get-convex/convex-backend:${CONVEX_IMAGE_TAG} \
+            $REGISTRY/corpx-prod-opencom-convex:${CONVEX_IMAGE_TAG}
+          docker push $REGISTRY/corpx-prod-opencom-convex:${CONVEX_IMAGE_TAG}
+
+  widget:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @opencom/widget build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opencom-widget-iife
+          path: |
+            apps/widget/dist/*.js
+            apps/widget/dist/*.iife.js

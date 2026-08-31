@@ -1,0 +1,30 @@
+# OpenCom web dashboard + public help center (apps/web)
+# Build from the monorepo root:
+#   docker build -f deploy/Dockerfile.web --build-arg NEXT_PUBLIC_OPENCOM_DEFAULT_BACKEND_URL=https://support-api.corpx.com .
+FROM node:20-bookworm-slim AS build
+WORKDIR /app
+RUN corepack enable && corepack prepare pnpm@9.15.4 --activate
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY apps/web/package.json apps/web/
+COPY packages ./packages
+COPY apps/web ./apps/web
+RUN pnpm install --frozen-lockfile --filter @opencom/web...
+ENV OPENCOM_NEXT_OUTPUT=standalone
+ARG NEXT_PUBLIC_OPENCOM_DEFAULT_BACKEND_URL
+ENV NEXT_PUBLIC_OPENCOM_DEFAULT_BACKEND_URL=${NEXT_PUBLIC_OPENCOM_DEFAULT_BACKEND_URL}
+RUN pnpm --filter @opencom/web build
+
+FROM node:20-bookworm-slim AS runtime
+WORKDIR /app
+ENV NODE_ENV=production
+ENV PORT=3000
+ENV HOSTNAME=0.0.0.0
+RUN apt-get update && apt-get install -y --no-install-recommends wget \
+  && rm -rf /var/lib/apt/lists/*
+COPY --from=build /app/apps/web/.next/standalone ./
+COPY --from=build /app/apps/web/.next/static ./apps/web/.next/static
+COPY --from=build /app/apps/web/public ./apps/web/public
+EXPOSE 3000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:3000/ || exit 1
+CMD ["node", "apps/web/server.js"]

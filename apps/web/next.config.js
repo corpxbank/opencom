@@ -41,6 +41,7 @@ const SECURITY_HEADERS = [
 ];
 
 const nextConfig = {
+  ...(process.env.OPENCOM_NEXT_OUTPUT ? { output: process.env.OPENCOM_NEXT_OUTPUT } : {}),
   transpilePackages: ["@opencom/ui", "@opencom/web-shared"],
   experimental: {
     // Reduce memory usage during webpack compilation
